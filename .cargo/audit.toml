@@ -1,0 +1,24 @@
+# cargo audit の設定。CI はリポジトリ直下から実行するので、ここに置いた設定が
+# アプリシェルとコアクレートの両方の Cargo.lock に適用される。
+
+[advisories]
+# zip 4.x の展開処理の脆弱性（シンボリックリンク・権限・AES 認証・ヘッダ名の不一致）。
+# zip を使うのは tauri-plugin-updater だけで、2.x の最新（2.13.1）でも zip 4 系に固定されている。
+# 修正版の zip 9 系に上がるのは 3.x（執筆時点ではアルファ版）からなので、いまは更新で解消できない。
+#
+# 影響が小さいと判断した理由:
+# - zip を展開するのは Windows で更新ファイルが zip だった場合だけ。このアプリは
+#   createUpdaterArtifacts: true（v1Compatible ではない）で、更新ファイルは .exe / .msi をそのまま
+#   配布するので、通常の更新では zip を展開しない。
+# - 展開の前に download_and_install が更新ファイルの署名を公開鍵で検証する。攻撃に使うには
+#   リリース用の署名鍵で署名された zip が必要になる。
+#
+# tauri-plugin-updater の安定版が zip 9 以上に上がったら、この除外は消すこと。
+ignore = [
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+]
