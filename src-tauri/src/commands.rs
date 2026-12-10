@@ -166,6 +166,12 @@ fn pick_monitor(pos: Option<(i32, i32)>) -> Result<xcap::Monitor, String> {
     Ok(monitors.swap_remove(idx))
 }
 
+fn apply_autostart(app: &AppHandle, enabled: bool) {
+    use tauri_plugin_autostart::ManagerExt;
+    let mgr = app.autolaunch();
+    let _ = if enabled { mgr.enable() } else { mgr.disable() };
+}
+
 #[cfg(test)]
 mod tests {
     /// 実ディスプレイのある開発機での疎通確認（ヘッドレス環境では失敗し得る）。
@@ -178,10 +184,4 @@ mod tests {
             "captured image should not be trivially small"
         );
     }
-}
-
-fn apply_autostart(app: &AppHandle, enabled: bool) {
-    use tauri_plugin_autostart::ManagerExt;
-    let mgr = app.autolaunch();
-    let _ = if enabled { mgr.enable() } else { mgr.disable() };
 }
