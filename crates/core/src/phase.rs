@@ -139,9 +139,7 @@ impl Timer {
         if self.paused() {
             return self.snapshot(false);
         }
-        if self.remaining > 0 {
-            self.remaining -= 1;
-        }
+        self.remaining = self.remaining.saturating_sub(1);
         let phase_changed = self.evaluate_transition();
         self.snapshot(phase_changed)
     }
@@ -151,47 +149,19 @@ impl Timer {
     /// 注意: Work→Incoming は作業タイマーを止めず（残りは減り続ける）、
     /// 「予兆は作業の最後の `INCOMING_LEAD_SECS` 秒に重なる」を表現する。
     fn evaluate_transition(&mut self) -> bool {
-        match self.phase {
-            Phase::Work => {
-                if self.remaining == 0 {
-                    // work_secs が極端に短い場合の保険。通常は Incoming を経由する。
-                    self.enter_shower();
-                    true
-                } else if self.remaining <= INCOMING_LEAD_SECS {
-                    // 作業タイマーは継続したまま見た目だけ予兆へ。
-                    self.phase = Phase::Incoming;
-                    true
-                } else {
-                    false
-                }
-            }
-            Phase::Incoming => {
-                if self.remaining == 0 {
-                    self.enter_shower();
-                    true
-                } else {
-                    false
-                }
-            }
-            Phase::Shower => {
-                if self.remaining == 0 {
-                    self.enter_clearing();
-                    true
-                } else {
-                    false
-                }
-            }
-            Phase::Clearing => {
-                if self.remaining == 0 {
-                    self.advance_cycle();
-                    true
-                } else {
-                    false
-                }
-            }
-            // セット終了は時間では遷移しない（Skip でのみ次のセッションへ）。
-            Phase::Finished => false,
+        match (self.phase, self.remaining) {
+            // Work から直接 0 になるのは work_secs が予兆より短い場合の保険。
+            (Phase::Work | Phase::Incoming, 0) => self.start_segment(Phase::Shower),
+            // 作業タイマーは継続したまま見た目だけ予兆へ（残りは引き継ぐ）。
+            (Phase::Work, 1..=INCOMING_LEAD_SECS) => self.phase = Phase::Incoming,
+            (Phase::Shower, 0) => self.start_segment(Phase::Clearing),
+            (Phase::Clearing, 0) => self.advance_cycle(),
+            // 区間の途中は遷移しない。セット終了は時間では遷移しない（Skip でのみ次へ）。
+            // フェーズを列挙しておき、新しいフェーズを足したときにここで気づけるようにする。
+            (Phase::Work | Phase::Incoming | Phase::Shower | Phase::Clearing, _)
+            | (Phase::Finished, _) => return false,
         }
+        true
     }
 
     /// Skip / Esc: 現在の区切りを先へ送る（要件 §3.5）。
@@ -203,8 +173,8 @@ impl Timer {
     /// セット終了へ。セット終了からは新しいセッション（セット 1）を開始する。
     pub fn skip(&mut self) -> TimerSnapshot {
         match self.phase {
-            Phase::Incoming => self.enter_work(),
-            Phase::Finished => self.restart_session(),
+            Phase::Incoming => self.start_work_cycle(self.cycle + 1),
+            Phase::Finished => self.start_work_cycle(1),
             _ => self.advance_cycle(),
         }
         self.snapshot(true)
@@ -229,10 +199,7 @@ impl Timer {
     /// クランプし、即時に反映されるようにする（実装計画 §4 のテスト観点）。
     pub fn update_config(&mut self, cfg: CycleConfig) {
         self.cfg = cfg;
-        let cap = self.segment_total_secs();
-        if self.remaining > cap {
-            self.remaining = cap;
-        }
+        self.remaining = self.remaining.min(self.segment_total_secs());
     }
 
     /// いま最終セットを消化中（このサイクルの雨上がりでセット終了する）か。
@@ -253,38 +220,21 @@ impl Timer {
     /// セット終了へ入り、タイマーを止める。
     fn advance_cycle(&mut self) {
         if self.is_last_set() {
-            self.enter_finished();
+            self.start_segment(Phase::Finished);
         } else {
-            self.enter_work();
+            self.start_work_cycle(self.cycle + 1);
         }
     }
 
-    fn enter_work(&mut self) {
-        self.phase = Phase::Work;
-        self.remaining = self.cfg.work_secs;
-        self.cycle += 1;
+    fn start_work_cycle(&mut self, cycle: u32) {
+        self.cycle = cycle;
+        self.start_segment(Phase::Work);
     }
 
-    /// 完了済みセッションのカウンターを初期化し、セット 1 から再開する。
-    fn restart_session(&mut self) {
-        self.phase = Phase::Work;
-        self.remaining = self.cfg.work_secs;
-        self.cycle = 1;
-    }
-
-    fn enter_finished(&mut self) {
-        self.phase = Phase::Finished;
-        self.remaining = 0;
-    }
-
-    fn enter_shower(&mut self) {
-        self.phase = Phase::Shower;
-        self.remaining = self.cfg.break_secs;
-    }
-
-    fn enter_clearing(&mut self) {
-        self.phase = Phase::Clearing;
-        self.remaining = self.clearing_total();
+    /// 新しい区間を全長から開始する。作業時間に重なる予兆への遷移では使わない。
+    fn start_segment(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.remaining = self.segment_total_secs();
     }
 
     fn snapshot(&self, phase_changed: bool) -> TimerSnapshot {
@@ -416,6 +366,34 @@ mod tests {
         assert!(s.phase_changed);
         assert_eq!(s.remaining_secs, 30);
         assert_eq!(s.incoming_progress, Some(0.0));
+    }
+
+    #[test]
+    fn one_second_work_goes_straight_to_shower() {
+        let mut t = Timer::new(CycleConfig {
+            work_secs: 1,
+            break_secs: 5,
+            sets: 1,
+        });
+        let s = t.tick();
+        assert!(s.phase_changed);
+        assert_eq!(s.phase, Phase::Shower);
+        assert_eq!(s.remaining_secs, 5);
+        assert_eq!(s.incoming_progress, None);
+    }
+
+    #[test]
+    fn short_work_keeps_its_remaining_time_when_incoming_starts() {
+        let mut t = Timer::new(CycleConfig {
+            work_secs: 2,
+            break_secs: 5,
+            sets: 1,
+        });
+        let s = t.tick();
+        assert!(s.phase_changed);
+        assert_eq!(s.phase, Phase::Incoming);
+        assert_eq!(s.remaining_secs, 1);
+        assert_eq!(t.tick().phase, Phase::Shower);
     }
 
     #[test]
