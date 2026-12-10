@@ -150,11 +150,16 @@ impl Timer {
     /// 「予兆は作業の最後の `INCOMING_LEAD_SECS` 秒に重なる」を表現する。
     fn evaluate_transition(&mut self) -> bool {
         match (self.phase, self.remaining) {
+            // Work から直接 0 になるのは work_secs が予兆より短い場合の保険。
             (Phase::Work | Phase::Incoming, 0) => self.start_segment(Phase::Shower),
+            // 作業タイマーは継続したまま見た目だけ予兆へ（残りは引き継ぐ）。
             (Phase::Work, 1..=INCOMING_LEAD_SECS) => self.phase = Phase::Incoming,
             (Phase::Shower, 0) => self.start_segment(Phase::Clearing),
             (Phase::Clearing, 0) => self.advance_cycle(),
-            _ => return false,
+            // 区間の途中は遷移しない。セット終了は時間では遷移しない（Skip でのみ次へ）。
+            // フェーズを列挙しておき、新しいフェーズを足したときにここで気づけるようにする。
+            (Phase::Work | Phase::Incoming | Phase::Shower | Phase::Clearing, _)
+            | (Phase::Finished, _) => return false,
         }
         true
     }
