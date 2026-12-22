@@ -16,9 +16,8 @@ mod windows;
 
 use std::sync::{atomic::AtomicBool, Mutex};
 
-use rainbreak_core::{CycleConfig, Phase, Timer};
+use rainbreak_core::Timer;
 use tauri::Manager;
-use tauri_plugin_global_shortcut::{Code, Shortcut, ShortcutState};
 
 use crate::state::AppState;
 
@@ -30,36 +29,7 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    if event.state != ShortcutState::Pressed {
-                        return;
-                    }
-                    let esc = Shortcut::new(None, Code::Escape);
-                    if shortcut != &esc {
-                        return;
-                    }
-                    // [デッドロック回避] このハンドラはプラグインが内部の
-                    // shortcuts ミューテックスを保持したままメインスレッドで呼ぶ。
-                    // ここから同期的に do_skip → shortcuts::sync → unregister と
-                    // 進むと同じミューテックスを再取得して自己デッドロックし、
-                    // アプリ全体が固まる（休憩中の Esc で発生していた不具合）。
-                    // 仕事はすべて async ランタイムへ逃がし、ハンドラは即返す。
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        // 作業中・セット終了中は Esc を奪わない（shortcuts::sync が解除しているが二重防御）。
-                        let state = app.state::<AppState>();
-                        let snap = { state.timer.lock().unwrap().current() };
-                        if snap.auto_pause_reason.is_none()
-                            && !matches!(snap.phase, Phase::Work | Phase::Finished)
-                        {
-                            commands::do_skip(&app);
-                        }
-                    });
-                })
-                .build(),
-        )
+        .plugin(shortcuts::plugin())
         .invoke_handler(tauri::generate_handler![
             commands::skip_break,
             commands::pause,
@@ -87,12 +57,9 @@ fn main() {
         .setup(|app| {
             let handle = app.handle();
             let cfg = config::load(handle);
-            let timer = Timer::new(
-                CycleConfig::from_minutes(cfg.work_min, cfg.break_min).with_sets(cfg.sets),
-            );
             app.manage(AppState {
-                timer: Mutex::new(timer),
-                config: Mutex::new(cfg.clone()),
+                timer: Mutex::new(Timer::new(cfg.cycle())),
+                config: Mutex::new(cfg),
                 auto_pause_rendered: AtomicBool::new(false),
             });
 
@@ -100,14 +67,7 @@ fn main() {
             tray::build(handle)?;
 
             // 起動時に作業フェーズの初期表示（HUD バー）を一度配信する。
-            {
-                let state = app.state::<AppState>();
-                let (snap, seg) = {
-                    let timer = state.timer.lock().unwrap();
-                    (timer.current(), timer.segment_total_secs())
-                };
-                glue::broadcast(handle, &snap, seg);
-            }
+            glue::update_timer(handle, |timer| timer.current());
 
             scheduler::spawn(handle.clone());
             updater::spawn_startup_check(handle);

@@ -1,41 +1,29 @@
 //! フロント → Rust のコマンド（実装計画 §3.3）と、トレイから呼ぶ補助関数。
 
-use rainbreak_core::CycleConfig;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::config::{self, AppConfig};
 use crate::state::AppState;
 use crate::{glue, presence};
 
-/// 現在状態（フェーズ遷移なし）を即時配信する。pause/resume/config 更新後に使う。
-fn broadcast_current(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let (snap, seg) = {
-        let timer = state.timer.lock().unwrap();
-        (timer.current(), timer.segment_total_secs())
-    };
-    glue::broadcast(app, &snap, seg);
-}
-
 /// Skip 実行（トレイ／グローバル Esc から共用）。
 pub fn do_skip(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let (snap, seg) = {
-        let mut timer = state.timer.lock().unwrap();
-        (timer.skip(), timer.segment_total_secs())
-    };
-    glue::broadcast(app, &snap, seg);
+    glue::update_timer(app, |timer| timer.skip());
 }
 
 /// 一時停止 / 再開のトグル（トレイから）。
 pub fn toggle_pause(app: &AppHandle) {
-    {
-        let state = app.state::<AppState>();
-        let mut timer = state.timer.lock().unwrap();
-        let paused = timer.manually_paused();
-        timer.set_paused(!paused);
-    }
-    broadcast_current(app);
+    glue::update_timer(app, |timer| {
+        timer.set_paused(!timer.manually_paused());
+        timer.current()
+    });
+}
+
+fn set_paused(app: &AppHandle, paused: bool) {
+    glue::update_timer(app, |timer| {
+        timer.set_paused(paused);
+        timer.current()
+    });
 }
 
 #[tauri::command]
@@ -45,20 +33,12 @@ pub fn skip_break(app: AppHandle) {
 
 #[tauri::command]
 pub fn pause(app: AppHandle) {
-    {
-        let state = app.state::<AppState>();
-        state.timer.lock().unwrap().set_paused(true);
-    }
-    broadcast_current(&app);
+    set_paused(&app, true);
 }
 
 #[tauri::command]
 pub fn resume(app: AppHandle) {
-    {
-        let state = app.state::<AppState>();
-        state.timer.lock().unwrap().set_paused(false);
-    }
-    broadcast_current(&app);
+    set_paused(&app, false);
 }
 
 #[tauri::command]
@@ -79,15 +59,13 @@ pub fn update_config(app: AppHandle, cfg: AppConfig) {
     {
         let state = app.state::<AppState>();
         let mut timer = state.timer.lock().unwrap();
-        timer.update_config(
-            CycleConfig::from_minutes(cfg.work_min, cfg.break_min).with_sets(cfg.sets),
-        );
+        timer.update_config(cfg.cycle());
         timer.update_presence(cfg.auto_pause, observation);
         *state.config.lock().unwrap() = cfg.clone();
     }
     apply_autostart(&app, cfg.autostart);
     let _ = app.emit("config-changed", cfg);
-    broadcast_current(&app);
+    glue::update_timer(&app, |timer| timer.current());
 }
 
 #[tauri::command]

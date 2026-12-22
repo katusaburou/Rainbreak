@@ -8,8 +8,6 @@
 export interface RainOptions {
 	/** 屈折元になる背景画像の URL（初期値。モードB が画面キャプチャで差し替える）。 */
 	backgroundUrl?: string;
-	/** 動きを抑制（prefers-reduced-motion）。true なら雨を初期化しない。 */
-	reducedMotion?: boolean;
 }
 
 export interface RainBackend {

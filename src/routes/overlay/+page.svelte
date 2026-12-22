@@ -1,10 +1,20 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { dev } from '$app/environment';
 	import { RainRenderer } from '$lib/rain';
 	import { AutumnRenderer } from '$lib/autumn/AutumnRenderer';
 	import { RainAudio } from '$lib/audio';
+	import { clamp } from '$lib/math';
 	import { prefersReducedMotion } from '$lib/motion';
+	import { BackgroundCapture } from '$lib/overlay/BackgroundCapture';
+	import {
+		CLEARING_SECS,
+		FINAL_CLEARING_SECS,
+		INCOMING_LEAD_SECS,
+		elapsedSecs,
+		type PhaseState
+	} from '$lib/overlay/phaseState';
+	import { isBrowserPreview, parsePreviewParams } from '$lib/overlay/preview';
+	import type { Scenery } from '$lib/overlay/scenery';
 	import {
 		onPhaseChanged,
 		onIncomingProgress,
@@ -12,20 +22,26 @@
 		onConfigChanged,
 		getConfig,
 		skipBreak,
-		captureScreen,
-		type Phase,
 		type Ambience,
+		type AppConfig,
 		type ColorMode
 	} from '$lib/ipc';
 	import type { UnlistenFn } from '@tauri-apps/api/event';
+
+	// 予兆（休憩 30 秒前〜）のガラス不透明度の上限。1 未満に抑えることで、
+	// クリックスルーと合わせて背後のライブ画面が読める＝作業を続けられる。
+	const INCOMING_MAX_OPACITY = 0.45;
+	// 通り雨入りでガラスが現れきるまでのフェード時間。
+	const SHOWER_GLASS_FADE_MS = 1200;
 
 	let canvas: HTMLCanvasElement;
 	let autumnCanvas: HTMLCanvasElement;
 	let ambience = $state<Ambience>('rain');
 	let colorMode = $state<ColorMode>('dark');
 	let preview = $state(false);
-	let phase = $state<Phase>('work');
-	let autoPaused = $state(false);
+	let current = $state<PhaseState>({ phase: 'work', last_set: false, auto_paused: false });
+	const phase = $derived(current.phase);
+	const autoPaused = $derived(current.auto_paused);
 	// 雨が描けない劣化モード（WebGL2 なし / reduced-motion / 初期化失敗）。
 	// canvas に CSS の静的ベールを出して「通り雨中」を可視化する。
 	let degraded = $state(false);
@@ -34,93 +50,45 @@
 	let rainbowElapsed = $state(0);
 	let rain: RainRenderer | null = null;
 	let autumn: AutumnRenderer | null = null;
-	let lastSetActive = false;
-	let remaining: number | undefined;
 	let audio: RainAudio | null = null;
 	let clearingTimer: ReturnType<typeof setInterval> | null = null;
 	const unlisten: UnlistenFn[] = [];
 
-	const CLEARING_SECS = 3; // Rust の CLEARING_SECS と一致
-	const FINAL_CLEARING_SECS = 10; // Rust の FINAL_CLEARING_SECS と一致（虹のタイムライン）
-	const INCOMING_LEAD_SECS = 30; // Rust の INCOMING_LEAD_SECS と一致
+	// 劣化モードでは屈折元背景の使い道が無いのでキャプチャ自体を省く。
+	const capture = new BackgroundCapture(
+		() => !!rain && !degraded && ambience === 'rain',
+		async (dataUrl) => rain?.setBackground(dataUrl)
+	);
 
-	// 予兆（休憩 30 秒前〜）のガラス不透明度の上限。1 未満に抑えることで、
-	// クリックスルーと合わせて背後のライブ画面が読める＝作業を続けられる。
-	const INCOMING_MAX_OPACITY = 0.45;
-	// 通り雨入りでガラスが現れきるまでのフェード時間。
-	const SHOWER_GLASS_FADE_MS = 1200;
-	// 画面キャプチャ（屈折元背景）の更新間隔。雨ガラス越しの像を実画面に追従させる。
-	const CAPTURE_REFRESH_MS = 2500;
-
-	let captureTimer: ReturnType<typeof setInterval> | null = null;
-	let captureInFlight = false;
-	let captureFailures = 0;
-
-	// 現在のディスプレイ表示を取り込み、雨ガラスの屈折元背景を差し替える（モードB）。
-	// Tauri 外（ブラウザプレビュー）や旧バックエンドでは失敗するので、
-	// 連続失敗でループを止めて静止画（モードA）のまま続行する。
-	async function refreshBackground() {
-		if (captureInFlight || !rain || ambience !== 'rain') return;
-		captureInFlight = true;
-		try {
-			const dataUrl = await captureScreen();
-			if (ambience !== 'rain') return;
-			await rain.setBackground(dataUrl);
-			captureFailures = 0;
-		} catch (e) {
-			if (++captureFailures >= 3) {
-				console.warn('rain: 画面キャプチャに失敗。静止画背景のまま続行します。', e);
-				stopCaptureLoop();
-			}
-		} finally {
-			captureInFlight = false;
-		}
-	}
-
-	function startCaptureLoop() {
-		// 劣化モードでは屈折元背景の使い道が無いのでキャプチャ自体を省く。
-		if (captureTimer || degraded || ambience !== 'rain') return;
-		captureFailures = 0;
-		void refreshBackground();
-		captureTimer = setInterval(() => void refreshBackground(), CAPTURE_REFRESH_MS);
-	}
-
-	function stopCaptureLoop() {
-		if (captureTimer) {
-			clearInterval(captureTimer);
-			captureTimer = null;
-		}
+	/** 選択中の風景の描画。初期化前は null。 */
+	function activeScenery(): Scenery | null {
+		return ambience === 'autumn' ? autumn : rain;
 	}
 
 	function stopClearingTween() {
-		if (clearingTimer) {
-			clearInterval(clearingTimer);
-			clearingTimer = null;
-		}
+		if (clearingTimer) clearInterval(clearingTimer);
+		clearingTimer = null;
 	}
 
-	function applyPhase(next: Phase, lastSet = false, remainingSecs?: number, pausedAutomatically = false) {
-		phase = next;
-		autoPaused = pausedAutomatically;
-		lastSetActive = lastSet;
-		remaining = remainingSecs;
-		const scenery = ambience === 'autumn' ? autumn : rain;
+	function applyPhase(next: PhaseState) {
+		current = next;
+		const scenery = activeScenery();
 		if (!scenery) return;
 		stopClearingTween();
 		// 虹と余韻は雨上がり（最終セット）限定。他フェーズへ移ったら引っ込める。
 		rainbow = false;
 		audio?.cancelAfterglow();
-		if (autoPaused) {
-			stopCaptureLoop();
+		if (next.auto_paused) {
+			capture.stop();
 			scenery.stop();
 			audio?.fadeOut(0.2);
 			return;
 		}
-		switch (next) {
+		switch (next.phase) {
 			case 'work':
 			// セット終了は今のところ作業と同じ退避のみ（終了演出はここに差し込む）。
 			case 'finished':
-				stopCaptureLoop();
+				capture.stop();
 				scenery.setIntensity(0);
 				scenery.stop();
 				audio?.fadeOut(1.5);
@@ -130,16 +98,17 @@
 				// ガラスは半透明上限に抑え、背景は実画面のキャプチャに切り替える
 				// （クリックスルー ON と合わせて、降り始めの 30 秒は作業を続けられる）。
 				scenery.setMaxOpacity(INCOMING_MAX_OPACITY);
-				startCaptureLoop();
-				scenery.setIntensity(Math.max(0, Math.min(1,
-					(INCOMING_LEAD_SECS - (remainingSecs ?? INCOMING_LEAD_SECS)) / INCOMING_LEAD_SECS)));
+				capture.start();
+				scenery.setIntensity(
+					clamp(elapsedSecs(INCOMING_LEAD_SECS, next.remaining_secs) / INCOMING_LEAD_SECS, 0, 1)
+				);
 				scenery.start();
 				break;
 			case 'shower':
 				// ガラスを現れきらせる。背景キャプチャは引き続き追従させ、
 				// 「いまの画面がガラス越しに雨に濡れている」見えにする。
 				scenery.setMaxOpacity(1, SHOWER_GLASS_FADE_MS);
-				startCaptureLoop();
+				capture.start();
 				scenery.setIntensity(1);
 				scenery.start();
 				if (ambience === 'rain') {
@@ -148,46 +117,54 @@
 					});
 				}
 				break;
-			case 'clearing': {
-				// 雨・音を CLEARING_SECS かけてフェードアウト。背景は最後の像で固定。
-				stopCaptureLoop();
-				scenery.setMaxOpacity(1);
-				scenery.start();
-				audio?.fadeOut(CLEARING_SECS);
-				// 自動停止からの復帰でも Rust の残り秒から演出位置を再現する。
-				const total = lastSet ? FINAL_CLEARING_SECS : CLEARING_SECS;
-				const elapsed = remainingSecs === undefined ? 0 : Math.max(0, total - remainingSecs);
-				const start = performance.now() - elapsed * 1000;
-				scenery.setIntensity(Math.max(0, 1 - elapsed / CLEARING_SECS));
-				clearingTimer = setInterval(() => {
-					const t = (performance.now() - start) / (CLEARING_SECS * 1000);
-					const v = Math.max(0, 1 - t);
-					scenery.setIntensity(v);
-					if (t >= 1) {
-						stopClearingTween();
-						scenery.stop();
-					}
-				}, 1000 / 30);
-				// 最終セットの雨上がり（FINAL_CLEARING_SECS）: 雨が引いたあとに
-				// 虹を架け（案1）、雫と遠くの鳥の余韻を鳴らす（案3）。
-				if (lastSet) {
-					rainbow = true;
-					rainbowElapsed = elapsed;
-					if (ambience === 'rain') audio?.playAfterglow(Math.max(0, CLEARING_SECS - elapsed));
-				}
+			case 'clearing':
+				startClearing(scenery, next);
 				break;
+		}
+	}
+
+	/** 雨上がり: 雨・音を CLEARING_SECS かけてフェードアウトする。背景は最後の像で固定。 */
+	function startClearing(scenery: Scenery, { last_set, remaining_secs }: PhaseState) {
+		capture.stop();
+		scenery.setMaxOpacity(1);
+		scenery.start();
+		audio?.fadeOut(CLEARING_SECS);
+		// 自動停止からの復帰でも Rust の残り秒から演出位置を再現する。
+		const elapsed = elapsedSecs(last_set ? FINAL_CLEARING_SECS : CLEARING_SECS, remaining_secs);
+		const start = performance.now() - elapsed * 1000;
+		scenery.setIntensity(Math.max(0, 1 - elapsed / CLEARING_SECS));
+		clearingTimer = setInterval(() => {
+			const t = (performance.now() - start) / (CLEARING_SECS * 1000);
+			scenery.setIntensity(Math.max(0, 1 - t));
+			if (t >= 1) {
+				stopClearingTween();
+				scenery.stop();
 			}
+		}, 1000 / 30);
+		// 最終セットの雨上がり（FINAL_CLEARING_SECS）: 雨が引いたあとに
+		// 虹を架け（案1）、雫と遠くの鳥の余韻を鳴らす（案3）。
+		if (last_set) {
+			rainbow = true;
+			rainbowElapsed = elapsed;
+			if (ambience === 'rain') audio?.playAfterglow(Math.max(0, CLEARING_SECS - elapsed));
 		}
 	}
 
 	function setAmbience(next: Ambience) {
 		if (next === ambience) return;
-		stopCaptureLoop();
+		capture.stop();
 		rain?.stop();
 		autumn?.stop();
 		audio?.fadeOut(0.3);
 		ambience = next;
-		applyPhase(phase, lastSetActive, remaining, autoPaused);
+		applyPhase(current);
+	}
+
+	function applyConfig(cfg: AppConfig) {
+		colorMode = cfg.color_mode ?? 'dark';
+		setAmbience(cfg.ambience ?? 'rain');
+		audio?.setVolume(cfg.volume);
+		audio?.setMuted(cfg.muted);
 	}
 
 	function onKeydown(e: KeyboardEvent) {
@@ -198,14 +175,14 @@
 	}
 
 	function skipCurrentBreak() {
-		if (dev && !('__TAURI_INTERNALS__' in window)) applyPhase('work');
+		if (isBrowserPreview()) applyPhase({ phase: 'work', last_set: false, auto_paused: false });
 		else void skipBreak();
 	}
 
 	onMount(async () => {
 		const reduced = prefersReducedMotion();
-		rain = new RainRenderer({ reducedMotion: reduced });
-		await rain.init(canvas, { backgroundUrl: '/bg/default.png', reducedMotion: reduced });
+		rain = new RainRenderer(reduced);
+		await rain.init(canvas, { backgroundUrl: '/bg/default.png' });
 		degraded = rain.isDegraded();
 		autumn = new AutumnRenderer(reduced);
 		autumn.init(autumnCanvas);
@@ -213,64 +190,37 @@
 		// 保存済みの音量／ミュートを初回の通り雨より前に反映する
 		// （config-changed を待たず、起動直後の最初の休憩でも設定が効くように）。
 		try {
-			const cfg = await getConfig();
-			colorMode = cfg.color_mode ?? 'dark';
-			setAmbience(cfg.ambience ?? 'rain');
-			audio.setVolume(cfg.volume);
-			audio.setMuted(cfg.muted);
+			applyConfig(await getConfig());
 		} catch {
 			// Tauri 外（ブラウザプレビュー）では既定値のまま。
 		}
 
 		try {
-			unlisten.push(await onPhaseChanged((p) => applyPhase(p.phase, p.last_set, p.remaining_secs, p.auto_paused)));
-			unlisten.push(await onTick((t) => { remaining = t.remaining_secs; }));
+			unlisten.push(await onPhaseChanged(applyPhase));
+			unlisten.push(await onTick((t) => { current.remaining_secs = t.remaining_secs; }));
 			unlisten.push(
-				await onIncomingProgress((p) => {
-					if (phase === 'incoming' && !autoPaused) {
-						(ambience === 'autumn' ? autumn : rain)?.setIntensity(p.p);
-					}
+				await onIncomingProgress(({ p }) => {
+					if (phase === 'incoming' && !autoPaused) activeScenery()?.setIntensity(p);
 				})
 			);
-			unlisten.push(
-				await onConfigChanged((c) => {
-					colorMode = c.color_mode ?? 'dark';
-					setAmbience(c.ambience ?? 'rain');
-					audio?.setVolume(c.volume);
-					audio?.setMuted(c.muted);
-				})
-			);
+			unlisten.push(await onConfigChanged(applyConfig));
 		} catch {
 			// Tauri 外（ブラウザプレビュー）ではイベント購読に失敗し得る。続行する。
 		}
 		window.addEventListener('keydown', onKeydown);
 
-		// [dev プレビュー] Tauri 外では phase イベントが来ないため、
-		// ?phase=shower などのクエリでフェーズを手動再現できるようにする。
-		// ?phase=clearing&last=1 で最終セットの虹・余韻も確認できる。
-		if (dev && !('__TAURI_INTERNALS__' in window)) {
+		if (isBrowserPreview()) {
 			preview = true;
-			const params = new URLSearchParams(location.search);
-			colorMode = params.get('mode') === 'light' ? 'light' : 'dark';
-			setAmbience(params.get('ambience') === 'autumn' ? 'autumn' : 'rain');
-			const p = params.get('phase');
-			if (
-				p === 'work' ||
-				p === 'incoming' ||
-				p === 'shower' ||
-				p === 'clearing' ||
-				p === 'finished'
-			) {
-				const parsed = Number(params.get('remaining'));
-				const previewRemaining = params.has('remaining') && Number.isFinite(parsed) ? parsed : undefined;
-				applyPhase(p, params.get('last') === '1', previewRemaining);
-			}
+			const params = parsePreviewParams(location.search);
+			colorMode = params.colorMode;
+			setAmbience(params.ambience);
+			if (params.state) applyPhase(params.state);
 		}
 	});
 
 	onDestroy(() => {
 		stopClearingTween();
-		stopCaptureLoop();
+		capture.stop();
 		for (const u of unlisten) u();
 		window.removeEventListener('keydown', onKeydown);
 		rain?.destroy();

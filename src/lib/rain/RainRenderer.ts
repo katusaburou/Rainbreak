@@ -16,32 +16,27 @@
 // 省電力（§4）: 非表示時は visibilitychange で確実に停止する
 // （raindrop-fx は内部 rAF 駆動。雨フェーズ外は完全停止で相殺）。
 
+import { clamp } from '$lib/math';
+import type { Scenery } from '$lib/overlay/scenery';
 import type { RainBackend, RainOptions } from './types';
 
 export type { RainOptions } from './types';
 
-export class RainRenderer {
+export class RainRenderer implements Scenery {
 	private canvas: HTMLCanvasElement | null = null;
 	private backend: RainBackend | null = null;
 	private intensity = 0;
 	private maxOpacity = 1;
-	private reducedMotion: boolean;
 	private desiredRunning = false;
 	private destroyed = false;
 	private resizeObserver: ResizeObserver | null = null;
 
-	constructor(opts: RainOptions = {}) {
-		this.reducedMotion = opts.reducedMotion ?? false;
-	}
+	/** `reducedMotion`（prefers-reduced-motion）が true なら雨を初期化しない。 */
+	constructor(private reducedMotion = false) {}
 
 	/** キャンバスと背景を結びつけ、バックエンドを初期化する。 */
 	async init(canvas: HTMLCanvasElement, opts: RainOptions = {}): Promise<void> {
 		this.canvas = canvas;
-		if (opts.reducedMotion !== undefined) this.reducedMotion = opts.reducedMotion;
-		const merged: RainOptions = {
-			...opts,
-			reducedMotion: this.reducedMotion
-		};
 
 		// 雨（劣化時は静的ベール）の見せ隠しフェード（setIntensity と連動）。
 		canvas.style.opacity = '0';
@@ -57,7 +52,7 @@ export class RainRenderer {
 			try {
 				const mod = await import('./RaindropFxBackend');
 				backend = new mod.RaindropFxBackend();
-				await backend.init(canvas, merged); // ここで WebGL コンテキストを取得
+				await backend.init(canvas, opts); // ここで WebGL コンテキストを取得
 				this.backend = backend;
 			} catch (e) {
 				// 取得済みの GPU リソースはベストエフォートで解放し、雨なしに統一。
@@ -85,10 +80,6 @@ export class RainRenderer {
 		this.intensity = clamp(value, 0, 1);
 		this.backend?.setIntensity(this.intensity);
 		this.applyOpacity();
-	}
-
-	getIntensity(): number {
-		return this.intensity;
 	}
 
 	/**
@@ -171,8 +162,4 @@ function supportsWebGL2(): boolean {
 	} catch {
 		return false;
 	}
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-	return Math.min(hi, Math.max(lo, v));
 }

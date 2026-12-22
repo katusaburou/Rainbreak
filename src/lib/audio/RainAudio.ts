@@ -5,6 +5,8 @@
 // 最終セットの雨上がりでは、雨が引いたあとに軒先の雫と遠くの鳥の声を合成で鳴らす。
 // 将来、録音ループ素材に差し替える場合もこの API の裏側で完結する。
 
+import { clamp } from '$lib/math';
+
 export class RainAudio {
 	private ctx: AudioContext | null = null;
 	/** 音量・ミュートを反映するマスター。雨のフェードとは独立に保つ
@@ -66,8 +68,7 @@ export class RainAudio {
 
 	/** 雨音を起動し、`duration` 秒かけてフェードイン。 */
 	fadeIn(duration = 2): void {
-		if (this.stopTimer) clearTimeout(this.stopTimer);
-		this.stopTimer = null;
+		this.cancelStop();
 		const ctx = this.ensureContext();
 		if (!this.started) {
 			this.source = this.buildNoiseSource(ctx);
@@ -87,7 +88,7 @@ export class RainAudio {
 		if (!this.ctx || !this.rainGain) return;
 		this.rampGain(this.rainGain, 0, duration);
 		const src = this.source;
-		if (this.stopTimer) clearTimeout(this.stopTimer);
+		this.cancelStop();
 		this.stopTimer = window.setTimeout(
 			() => {
 				this.stopTimer = null;
@@ -103,6 +104,12 @@ export class RainAudio {
 			},
 			duration * 1000 + 100
 		);
+	}
+
+	/** fadeOut が予約した雨音の停止を取り消す。 */
+	private cancelStop(): void {
+		if (this.stopTimer) clearTimeout(this.stopTimer);
+		this.stopTimer = null;
 	}
 
 	/**
@@ -200,7 +207,7 @@ export class RainAudio {
 	}
 
 	setVolume(v: number): void {
-		this.volume = Math.min(1, Math.max(0, v));
+		this.volume = clamp(v, 0, 1);
 		this.rampGain(this.master, this.targetGain(), 0.2);
 	}
 
@@ -222,8 +229,7 @@ export class RainAudio {
 	}
 
 	destroy(): void {
-		if (this.stopTimer) clearTimeout(this.stopTimer);
-		this.stopTimer = null;
+		this.cancelStop();
 		this.cancelAfterglow();
 		try {
 			this.source?.stop();

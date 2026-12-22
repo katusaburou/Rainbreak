@@ -1,3 +1,5 @@
+import type { Scenery } from '$lib/overlay/scenery';
+
 interface Leaf {
 	x: number;
 	y: number;
@@ -20,7 +22,7 @@ const PALETTE = [
 	['#d96649', '#98372f', '#592920']
 ];
 
-export class AutumnRenderer {
+export class AutumnRenderer implements Scenery {
 	private canvas: HTMLCanvasElement | null = null;
 	private ctx: CanvasRenderingContext2D | null = null;
 	private sprites: HTMLCanvasElement[] = [];
