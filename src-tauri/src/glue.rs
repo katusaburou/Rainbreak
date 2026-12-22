@@ -6,7 +6,7 @@
 
 use std::sync::atomic::Ordering;
 
-use rainbreak_core::{Phase, TimerSnapshot};
+use rainbreak_core::{Phase, Timer, TimerSnapshot};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -35,9 +35,21 @@ struct IncomingPayload {
     p: f32,
 }
 
+/// タイマーを操作し、その結果のスナップショットを配信する。
+///
+/// 配信（ウィンドウ・トレイ操作を伴う）の前に必ずタイマーのロックを手放す。
+pub fn update_timer(app: &AppHandle, f: impl FnOnce(&mut Timer) -> TimerSnapshot) {
+    let (snap, seg_total) = {
+        let state = app.state::<AppState>();
+        let mut timer = state.timer.lock().unwrap();
+        (f(&mut timer), timer.segment_total_secs())
+    };
+    broadcast(app, &snap, seg_total);
+}
+
 /// 1 スナップショットぶんの反映: tick イベント、必要なら予兆進捗・フェーズ遷移、
 /// そしてトレイ更新。`seg_total` は HUD の充填率の分母。
-pub fn broadcast(app: &AppHandle, snap: &TimerSnapshot, seg_total: u32) {
+fn broadcast(app: &AppHandle, snap: &TimerSnapshot, seg_total: u32) {
     let _ = app.emit(
         "tick",
         TickPayload {

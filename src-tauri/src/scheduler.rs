@@ -28,17 +28,12 @@ pub fn spawn(app: AppHandle) {
 
             let observation = presence::sample();
 
-            let (snap, seg_total) = {
-                let state = app.state::<AppState>();
-                let mut timer = state.timer.lock().unwrap();
+            glue::update_timer(&app, |timer| {
                 // update_config と同じ順序でロックし、古い設定で自動停止を戻さない。
-                let enabled = state.config.lock().unwrap().auto_pause;
+                let enabled = app.state::<AppState>().config.lock().unwrap().auto_pause;
                 timer.update_presence(enabled, observation);
-                let snap = timer.tick();
-                (snap, timer.segment_total_secs())
-            };
-
-            glue::broadcast(&app, &snap, seg_total);
+                timer.tick()
+            });
         }
     });
 }

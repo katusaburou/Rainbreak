@@ -12,6 +12,7 @@
 // - `destroy()` は存在しない（stop/resize/setBackground のみ）。
 
 import type RaindropFX from 'raindrop-fx';
+import { clamp, expLerp, lerp } from '$lib/math';
 import type { RainBackend, RainOptions } from './types';
 
 type FxOptions = RaindropFX['options'];
@@ -184,17 +185,4 @@ function intensityParams(i: number): Partial<FxOptions> {
 		trailDropDensity: lerp(0.1, 0.25, i),
 		evaporate: lerp(30, 10, i)
 	};
-}
-
-function lerp(a: number, b: number, t: number): number {
-	return a + (b - a) * t;
-}
-
-/** 等比補間（a, b > 0）。レート系パラメータを体感が滑らかな倍率変化で動かす。 */
-function expLerp(a: number, b: number, t: number): number {
-	return a * Math.pow(b / a, t);
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-	return Math.min(hi, Math.max(lo, v));
 }

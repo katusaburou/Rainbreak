@@ -3,7 +3,8 @@
 //! 項目は最小（要件 §3.6）: 作業/休憩分・音量・ミュート・自動起動。
 //! OS の設定ディレクトリに JSON で保存する。
 
-use serde::{Deserialize, Serialize};
+use rainbreak_core::CycleConfig;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -82,39 +83,49 @@ impl AppConfig {
         self.sets = self.sets.min(99);
         self
     }
-}
 
-fn config_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|dir| dir.join("config.json"))
-}
-
-/// 設定を読み込む。無ければ既定値。
-pub fn load(app: &AppHandle) -> AppConfig {
-    let Some(path) = config_path(app) else {
-        return AppConfig::default();
-    };
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<AppConfig>(&text)
-            .map(AppConfig::sanitized)
-            .unwrap_or_default(),
-        Err(_) => AppConfig::default(),
+    /// 状態機械へ渡すサイクル設定。
+    pub fn cycle(&self) -> CycleConfig {
+        CycleConfig::from_minutes(self.work_min, self.break_min).with_sets(self.sets)
     }
 }
 
-/// 設定を保存する。
-pub fn save(app: &AppHandle, cfg: &AppConfig) {
-    let Some(path) = config_path(app) else {
+const CONFIG_FILE: &str = "config.json";
+const UI_STATE_FILE: &str = "ui-state.json";
+
+fn config_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|dir| dir.join(name))
+}
+
+/// 設定ディレクトリの JSON を読む。無い・読めない・壊れている場合は `None`。
+fn read_json<T: DeserializeOwned>(app: &AppHandle, name: &str) -> Option<T> {
+    let text = fs::read_to_string(config_file(app, name)?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 設定ディレクトリへ JSON で保存する（失敗は無視し、動作を続ける）。
+fn write_json<T: Serialize>(app: &AppHandle, name: &str, value: &T) {
+    let Some(path) = config_file(app, name) else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+    if let Ok(text) = serde_json::to_string_pretty(value) {
         let _ = fs::write(&path, text);
     }
+}
+
+/// 設定を読み込む。無ければ既定値。
+pub fn load(app: &AppHandle) -> AppConfig {
+    read_json::<AppConfig>(app, CONFIG_FILE)
+        .map(AppConfig::sanitized)
+        .unwrap_or_default()
+}
+
+/// 設定を保存する。
+pub fn save(app: &AppHandle, cfg: &AppConfig) {
+    write_json(app, CONFIG_FILE, cfg);
 }
 
 // ---- UI 状態（HUD のドラッグ位置・サイズ） ----
@@ -135,35 +146,14 @@ pub struct UiState {
     pub hud_size: Option<(u32, u32)>,
 }
 
-fn ui_state_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|dir| dir.join("ui-state.json"))
-}
-
 /// 保存済みの UI 状態（無ければ既定値 → HUD は右下・既定サイズ）。
 pub fn load_ui_state(app: &AppHandle) -> UiState {
-    let Some(path) = ui_state_path(app) else {
-        return UiState::default();
-    };
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    read_json(app, UI_STATE_FILE).unwrap_or_default()
 }
 
 /// UI 状態を保存する（移動／リサイズのデバウンス後に呼ばれる）。
 pub fn save_ui_state(app: &AppHandle, state: UiState) {
-    let Some(path) = ui_state_path(app) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(&path, text);
-    }
+    write_json(app, UI_STATE_FILE, &state);
 }
 
 #[cfg(test)]

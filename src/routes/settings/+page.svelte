@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { getAppVersion, getConfig, updateConfig, type AppConfig } from '$lib/ipc';
+	import { clamp } from '$lib/math';
 
 	let cfg = $state<AppConfig>({
 		ambience: 'rain',
@@ -41,8 +42,8 @@
 				work_min: clampInt(cfg.work_min, 1, 180),
 				break_min: clampInt(cfg.break_min, 1, 60),
 				sets: clampInt(cfg.sets, 0, 99),
-				volume: Math.min(1, Math.max(0, cfg.volume)),
-				hud_opacity: Math.min(1, Math.max(0.1, cfg.hud_opacity))
+				volume: clamp(cfg.volume, 0, 1),
+				hud_opacity: clamp(cfg.hud_opacity, 0.1, 1)
 			});
 			savedAt = Date.now();
 		} finally {
@@ -51,8 +52,7 @@
 	}
 
 	function clampInt(v: number, lo: number, hi: number): number {
-		const n = Math.round(Number(v) || lo);
-		return Math.min(hi, Math.max(lo, n));
+		return clamp(Math.round(Number(v) || lo), lo, hi);
 	}
 </script>
 
